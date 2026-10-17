@@ -1,0 +1,18 @@
+{
+  "duration_seconds": 30.0,
+  "width": 1080,
+  "height": 1920,
+  "fps": "30/1",
+  "frames": 900,
+  "audio_codec": "aac",
+  "audio_hz": "48000",
+  "black_frames": [],
+  "seam_mean_pixel_delta_255": 0.35238233024691357,
+  "adjacent_start_delta": 0.07696759259259259,
+  "adjacent_end_delta": 0.7603202160493827,
+  "aac_peak_linear": 0.4516810178756714,
+  "aac_boundary_jump_linear": 0.0003418310370761901,
+  "aac_boundary_jump_dbfs": -69.32377014775494,
+  "audio_sample_delta_p99": 0.012751776957884431,
+  "seam_below_normal_p99": true
+}
