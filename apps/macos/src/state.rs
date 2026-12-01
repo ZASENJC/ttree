@@ -6,12 +6,12 @@
 use crate::shortcut_recorder::ShortcutField;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::GlobalHotKeyManager;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
@@ -20,7 +20,9 @@ use objc2_app_kit::{
     NSSecureTextField, NSSlider, NSTextField, NSTextView, NSView, NSVisualEffectView, NSWindow,
 };
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSActivityOptions, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -54,6 +56,58 @@ use crate::ui_helpers::{
 const AUTO_TRANSLATE_DEBOUNCE: Duration = Duration::from_millis(650);
 const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 const BACKDROP_SAMPLE_INTERVAL: Duration = Duration::from_millis(120);
+const OCR_WARMUP_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// 包装 Tokio UI 事件发送端，在入队后立刻通过 GCD 主队列唤醒主线程，
+/// 彻底摆脱 macOS App Nap 对重复 `NSTimer` 轮询的合并节流延迟。
+#[derive(Clone)]
+pub struct UiEventSender {
+    tx: UnboundedSender<UiEvent>,
+    wake: fn(),
+}
+
+impl UiEventSender {
+    pub fn new(tx: UnboundedSender<UiEvent>, wake: fn()) -> Self {
+        Self { tx, wake }
+    }
+
+    pub fn send(
+        &self,
+        event: UiEvent,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<UiEvent>> {
+        let res = self.tx.send(event);
+        if res.is_ok() {
+            (self.wake)();
+        }
+        res
+    }
+}
+
+/// 在截图 OCR 期间持有 macOS `NSProcessInfo` 用户发起高优先级活动令牌，
+/// 防止窗口隐藏后系统立即进入 App Nap 降频 Vision / ANECompilerService 与主线程 RunLoop。
+pub struct OcrActivityGuard {
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl OcrActivityGuard {
+    pub fn begin(reason: &str) -> Self {
+        let options = NSActivityOptions(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep.0
+                | NSActivityOptions::LatencyCritical.0,
+        );
+        let token = NSProcessInfo::processInfo()
+            .beginActivityWithOptions_reason(options, &NSString::from_str(reason));
+        Self { token }
+    }
+}
+
+impl Drop for OcrActivityGuard {
+    fn drop(&mut self) {
+        unsafe {
+            NSProcessInfo::processInfo().endActivity(&self.token);
+        }
+    }
+}
 
 const SPLITTER_SOURCE: u8 = 1;
 const SPLITTER_LANG: u8 = 2;
@@ -413,7 +467,7 @@ pub struct AppController {
     update_view: ttree_updater::View,
     pub mtm: MainThreadMarker,
     pub rt: TokioHandle,
-    pub ui_tx: UnboundedSender<UiEvent>,
+    pub ui_tx: UiEventSender,
     pub settings: Arc<SettingsStore>,
     pub history: Arc<HistoryStore>,
 
@@ -480,6 +534,9 @@ pub struct AppController {
     pub ink_tone: f64,
     pub target_ink_tone: f64,
     pub last_backdrop_sample: Option<Instant>,
+    pub ocr_in_flight: bool,
+    pub ocr_activity: Option<OcrActivityGuard>,
+    pub last_ocr_warmup_check: SystemTime,
 }
 
 impl AppController {
@@ -487,7 +544,7 @@ impl AppController {
     pub fn build(
         mtm: MainThreadMarker,
         rt: TokioHandle,
-        ui_tx: UnboundedSender<UiEvent>,
+        ui_tx: UiEventSender,
         settings: Arc<SettingsStore>,
         history: Arc<HistoryStore>,
         hotkey_mgr: GlobalHotKeyManager,
@@ -718,6 +775,9 @@ impl AppController {
             ink_tone: initial_tone,
             target_ink_tone: initial_tone,
             last_backdrop_sample: None,
+            ocr_in_flight: false,
+            ocr_activity: None,
+            last_ocr_warmup_check: SystemTime::now(),
         };
 
         ctrl.refresh_hymt_ui_state();
@@ -2251,6 +2311,12 @@ impl AppController {
     }
 
     pub fn trigger_ocr(&mut self) {
+        if self.ocr_in_flight {
+            return;
+        }
+        self.ocr_in_flight = true;
+        // 在隐藏窗口前申请高优先级活动断言，防止菜单栏 Accessory 进程因无可见窗口立即落入 App Nap。
+        self.ocr_activity = Some(OcrActivityGuard::begin("TTREE Screenshot OCR"));
         self.hide_window();
         #[cfg(feature = "updater-smoke")]
         let evidence = {
@@ -3388,41 +3454,45 @@ impl AppController {
                     set_text_view_styled(&self.translate_ui.ai_tv, &err, false);
                 }
             }
-            UiEvent::OcrCompleted { outcome } => match outcome {
-                Ok(OcrOutcome::Text(raw_text)) => {
-                    let text = if self.settings.appearance().ocr_strip_newlines {
-                        ttree_core::normalize_ocr_newlines(&raw_text)
-                    } else {
-                        raw_text
-                    };
-                    self.switch_tab(TabMode::Translate);
-                    self.show_and_focus_window();
-                    set_text_view_string(&self.translate_ui.input_tv, &text);
-                    self.translate_ui.input_placeholder.setHidden(true);
-                    self.last_observed_source = text;
-                    self.start_translation();
+            UiEvent::OcrCompleted { outcome } => {
+                self.ocr_in_flight = false;
+                let _activity = self.ocr_activity.take();
+                match outcome {
+                    Ok(OcrOutcome::Text(raw_text)) => {
+                        let text = if self.settings.appearance().ocr_strip_newlines {
+                            ttree_core::normalize_ocr_newlines(&raw_text)
+                        } else {
+                            raw_text
+                        };
+                        self.switch_tab(TabMode::Translate);
+                        self.show_and_focus_window();
+                        set_text_view_string(&self.translate_ui.input_tv, &text);
+                        self.translate_ui.input_placeholder.setHidden(true);
+                        self.last_observed_source = text;
+                        self.start_translation();
+                    }
+                    Ok(OcrOutcome::Cancelled) | Ok(OcrOutcome::Busy) => {}
+                    Ok(OcrOutcome::EmptyText) => {
+                        self.switch_tab(TabMode::Translate);
+                        self.show_and_focus_window();
+                        set_text_view_styled(
+                            &self.translate_ui.web_tv,
+                            "所选截图区域未识别到文字，请重新框选。",
+                            true,
+                        );
+                    }
+                    Ok(OcrOutcome::PermissionDenied(msg)) => {
+                        self.switch_tab(TabMode::Translate);
+                        self.show_and_focus_window();
+                        set_text_view_styled(&self.translate_ui.web_tv, &msg, false);
+                    }
+                    Err(err) => {
+                        self.switch_tab(TabMode::Translate);
+                        self.show_and_focus_window();
+                        set_text_view_styled(&self.translate_ui.web_tv, &err, false);
+                    }
                 }
-                Ok(OcrOutcome::Cancelled) | Ok(OcrOutcome::Busy) => {}
-                Ok(OcrOutcome::EmptyText) => {
-                    self.switch_tab(TabMode::Translate);
-                    self.show_and_focus_window();
-                    set_text_view_styled(
-                        &self.translate_ui.web_tv,
-                        "所选截图区域未识别到文字，请重新框选。",
-                        true,
-                    );
-                }
-                Ok(OcrOutcome::PermissionDenied(msg)) => {
-                    self.switch_tab(TabMode::Translate);
-                    self.show_and_focus_window();
-                    set_text_view_styled(&self.translate_ui.web_tv, &msg, false);
-                }
-                Err(err) => {
-                    self.switch_tab(TabMode::Translate);
-                    self.show_and_focus_window();
-                    set_text_view_styled(&self.translate_ui.web_tv, &err, false);
-                }
-            },
+            }
             UiEvent::SelectionCapturedForTranslate {
                 text,
                 fallback_toggle,
@@ -3599,6 +3669,26 @@ impl AppController {
             if since.elapsed() >= RESIZE_SAVE_DEBOUNCE {
                 self.pending_resize_save = None;
                 self.settings.save_pane_layout(self.pane_layout);
+            }
+        }
+
+        // 定期及系统休眠唤醒后（SystemTime 跨越休眠时长）检查 macOS E5RT/ANE 编译缓存是否被系统清理；
+        // 若被清理则在后台静默重建，避免下次截图 OCR 撞上 15~30 秒冷编译。
+        if !self.ocr_in_flight {
+            let now = SystemTime::now();
+            let elapsed = now
+                .duration_since(self.last_ocr_warmup_check)
+                .unwrap_or(OCR_WARMUP_CHECK_INTERVAL);
+            if elapsed >= OCR_WARMUP_CHECK_INTERVAL {
+                self.last_ocr_warmup_check = now;
+                self.rt.spawn(async {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        if ttree_ocr::needs_warmup() {
+                            ttree_ocr::warmup_background();
+                        }
+                    })
+                    .await;
+                });
             }
         }
     }

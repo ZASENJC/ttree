@@ -58,12 +58,11 @@ pub fn recognize_file(path: &str) -> Result<OcrOutcome, String> {
 }
 
 fn recognize_raw_bgra_on_mta(raw: &RawBgraImage) -> Result<OcrOutcome, String> {
-    let engines = build_candidate_engines();
-    if engines.is_empty() {
+    let Some((primary_engine, primary_tag)) = build_primary_engine() else {
         return Ok(OcrOutcome::PermissionDenied(
             MISSING_LANG_PACK_HINT.to_string(),
         ));
-    }
+    };
 
     // Pass 1：双线性放大 + 外圈自适应背景色填充边距
     let pass1_img = prepare_primary_for_ocr(raw)?;
@@ -72,7 +71,7 @@ fn recognize_raw_bgra_on_mta(raw: &RawBgraImage) -> Result<OcrOutcome, String> {
     let mut best_text = String::new();
     let mut best_score: i64 = 0;
 
-    if let Ok(text) = run_engine_and_format(&engines[0], &pass1_bmp) {
+    if let Ok(text) = run_engine_and_format(&primary_engine, &pass1_bmp) {
         let sc = score_ocr_text(&text);
         if sc > best_score {
             best_score = sc;
@@ -88,7 +87,7 @@ fn recognize_raw_bgra_on_mta(raw: &RawBgraImage) -> Result<OcrOutcome, String> {
     // Pass 2：深色模式自动反相 + 分位数对比度拉伸 + S 曲线锐化
     if let Ok(pass2_img) = prepare_high_contrast_for_ocr(raw) {
         if let Ok(pass2_bmp) = software_bitmap_from_bgra(&pass2_img) {
-            if let Ok(text) = run_engine_and_format(&engines[0], &pass2_bmp) {
+            if let Ok(text) = run_engine_and_format(&primary_engine, &pass2_bmp) {
                 let sc = score_ocr_text(&text);
                 if sc > best_score {
                     best_score = sc;
@@ -96,11 +95,11 @@ fn recognize_raw_bgra_on_mta(raw: &RawBgraImage) -> Result<OcrOutcome, String> {
                 }
             }
 
-            // 若仍为空或得分极低，尝试备用语言引擎（例如用户框选了日文/韩文或纯英文）
+            // 仅在首选引擎两轮得分均极低时才按需初始化备用语言引擎（避免热路径重复构建多语种 WinRT 引擎）
             if best_score < 6 {
-                for fallback_engine in engines.iter().skip(1).take(2) {
+                for fallback_engine in build_fallback_engines(&primary_tag, 2) {
                     for bmp in [&pass1_bmp, &pass2_bmp] {
-                        if let Ok(text) = run_engine_and_format(fallback_engine, bmp) {
+                        if let Ok(text) = run_engine_and_format(&fallback_engine, bmp) {
                             let sc = score_ocr_text(&text);
                             if sc > best_score {
                                 best_score = sc;
@@ -125,12 +124,11 @@ fn recognize_raw_bgra_on_mta(raw: &RawBgraImage) -> Result<OcrOutcome, String> {
 }
 
 fn recognize_encoded_bytes_on_mta(bytes: &[u8]) -> Result<OcrOutcome, String> {
-    let engines = build_candidate_engines();
-    if engines.is_empty() {
+    let Some((primary_engine, primary_tag)) = build_primary_engine() else {
         return Ok(OcrOutcome::PermissionDenied(
             MISSING_LANG_PACK_HINT.to_string(),
         ));
-    }
+    };
 
     let stream = InMemoryRandomAccessStream::new().map_err(|e| format!("创建内存流失败: {e}"))?;
     let output = stream
@@ -169,15 +167,25 @@ fn recognize_encoded_bytes_on_mta(bytes: &[u8]) -> Result<OcrOutcome, String> {
     let mut best_text = String::new();
     let mut best_score: i64 = 0;
 
-    for engine in engines.iter().take(3) {
-        if let Ok(text) = run_engine_and_format(engine, &bgra_bmp) {
-            let sc = score_ocr_text(&text);
-            if sc > best_score {
-                best_score = sc;
-                best_text = text;
-            }
-            if best_score >= 6 {
-                break;
+    if let Ok(text) = run_engine_and_format(&primary_engine, &bgra_bmp) {
+        let sc = score_ocr_text(&text);
+        if sc > best_score {
+            best_score = sc;
+            best_text = text;
+        }
+    }
+
+    if best_score < 6 {
+        for engine in build_fallback_engines(&primary_tag, 2) {
+            if let Ok(text) = run_engine_and_format(&engine, &bgra_bmp) {
+                let sc = score_ocr_text(&text);
+                if sc > best_score {
+                    best_score = sc;
+                    best_text = text;
+                }
+                if best_score >= 6 {
+                    break;
+                }
             }
         }
     }
@@ -203,51 +211,39 @@ fn software_bitmap_from_bgra(img: &RawBgraImage) -> Result<SoftwareBitmap, Strin
     .map_err(|e| format!("构建 SoftwareBitmap 失败: {e}"))
 }
 
-fn try_push_tag(engines: &mut Vec<OcrEngine>, seen_tags: &mut Vec<String>, tag_str: &str) {
-    let lower = tag_str.to_ascii_lowercase();
-    if seen_tags.contains(&lower) {
-        return;
-    }
-    if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag_str)) {
-        if let Ok(eng) = OcrEngine::TryCreateFromLanguage(&lang) {
-            if let Ok(eng_lang) = eng.RecognizerLanguage() {
-                if let Ok(resolved) = eng_lang.LanguageTag() {
-                    let resolved_lower = resolved.to_string().to_ascii_lowercase();
-                    if !seen_tags.contains(&resolved_lower) {
-                        seen_tags.push(resolved_lower);
-                        engines.push(eng);
-                        return;
-                    }
-                }
-            }
-            seen_tags.push(lower);
-            engines.push(eng);
-        }
-    }
+const PREFERRED_ZH_TAGS: &[&str] = &[
+    "zh-Hans-CN",
+    "zh-Hans",
+    "zh-CN",
+    "zh-Hant-TW",
+    "zh-Hant-HK",
+    "zh-Hant",
+];
+
+const EXTRA_FALLBACK_TAGS: &[&str] = &["en-US", "en-GB", "ja", "ko"];
+
+fn resolved_engine_tag(eng: &OcrEngine, fallback: &str) -> String {
+    eng.RecognizerLanguage()
+        .and_then(|l| l.LanguageTag())
+        .map(|t| t.to_string().to_ascii_lowercase())
+        .unwrap_or_else(|_| fallback.to_ascii_lowercase())
 }
 
-/// 按优先级构建已安装的 OCR 语言引擎列表：
-/// 1. 简体中文 (`zh-Hans-CN` / `zh-Hans` / `zh-CN`) —— 支持中英双语混排，优先级最高
-/// 2. 繁体中文 (`zh-Hant-TW` / `zh-Hant-HK` / `zh-Hant`)
-/// 3. 用户系统首选语言 (`TryCreateFromUserProfileLanguages`)
-/// 4. 英文 / 日文 / 韩文 (`en-US` / `ja` / `ko`)
-fn build_candidate_engines() -> Vec<OcrEngine> {
-    let mut engines = Vec::new();
-    let mut seen_tags = Vec::<String>::new();
+fn try_create_engine_for_tag(tag_str: &str) -> Option<(OcrEngine, String)> {
+    let lang = Language::CreateLanguage(&HSTRING::from(tag_str)).ok()?;
+    let eng = OcrEngine::TryCreateFromLanguage(&lang).ok()?;
+    let resolved = resolved_engine_tag(&eng, tag_str);
+    Some((eng, resolved))
+}
 
-    // 1. 显式尝试中英双语能力最强的中文识别包
-    for preferred in [
-        "zh-Hans-CN",
-        "zh-Hans",
-        "zh-CN",
-        "zh-Hant-TW",
-        "zh-Hant-HK",
-        "zh-Hant",
-    ] {
-        try_push_tag(&mut engines, &mut seen_tags, preferred);
+/// 仅创建优先级最高的首选 OCR 引擎（命中即返回，避免热路径重复实例化所有语言包引擎）。
+fn build_primary_engine() -> Option<(OcrEngine, String)> {
+    for preferred in PREFERRED_ZH_TAGS {
+        if let Some(found) = try_create_engine_for_tag(preferred) {
+            return Some(found);
+        }
     }
 
-    // 2. 枚举系统已安装的识别语言，优先把任何 zh-* 排在前面
     if let Ok(installed) = OcrEngine::AvailableRecognizerLanguages() {
         let count = installed.Size().unwrap_or(0);
         for i in 0..count {
@@ -255,28 +251,92 @@ fn build_candidate_engines() -> Vec<OcrEngine> {
                 if let Ok(tag) = lang.LanguageTag() {
                     let s = tag.to_string();
                     if s.to_ascii_lowercase().starts_with("zh") {
-                        try_push_tag(&mut engines, &mut seen_tags, &s);
+                        if let Some(found) = try_create_engine_for_tag(&s) {
+                            return Some(found);
+                        }
                     }
                 }
             }
         }
     }
 
-    // 3. 用户系统 Profile 默认语言
     if let Ok(user_eng) = OcrEngine::TryCreateFromUserProfileLanguages() {
-        let already_in = user_eng
-            .RecognizerLanguage()
-            .and_then(|l| l.LanguageTag())
-            .map(|t| seen_tags.contains(&t.to_string().to_ascii_lowercase()))
-            .unwrap_or(false);
-        if !already_in {
-            engines.push(user_eng);
+        let tag = resolved_engine_tag(&user_eng, "user-profile");
+        return Some((user_eng, tag));
+    }
+
+    for extra in EXTRA_FALLBACK_TAGS {
+        if let Some(found) = try_create_engine_for_tag(extra) {
+            return Some(found);
         }
     }
 
-    // 4. 其余常用语言包兜底
-    for extra in ["en-US", "en-GB", "ja", "ko"] {
-        try_push_tag(&mut engines, &mut seen_tags, extra);
+    None
+}
+
+fn try_push_tag(
+    engines: &mut Vec<OcrEngine>,
+    seen_tags: &mut Vec<String>,
+    tag_str: &str,
+    max_count: usize,
+) {
+    if engines.len() >= max_count {
+        return;
+    }
+    let lower = tag_str.to_ascii_lowercase();
+    if seen_tags.contains(&lower) {
+        return;
+    }
+    if let Some((eng, resolved_lower)) = try_create_engine_for_tag(tag_str) {
+        if !seen_tags.contains(&resolved_lower) {
+            seen_tags.push(resolved_lower);
+            engines.push(eng);
+        } else {
+            seen_tags.push(lower);
+        }
+    }
+}
+
+/// 按需构建备用语言 OCR 引擎列表（最多 `max_count` 个），跳过已执行过的首选引擎标签。
+fn build_fallback_engines(primary_tag: &str, max_count: usize) -> Vec<OcrEngine> {
+    let mut engines = Vec::new();
+    let mut seen_tags = vec![primary_tag.to_ascii_lowercase()];
+
+    for preferred in PREFERRED_ZH_TAGS {
+        try_push_tag(&mut engines, &mut seen_tags, preferred, max_count);
+    }
+
+    if engines.len() < max_count {
+        if let Ok(installed) = OcrEngine::AvailableRecognizerLanguages() {
+            let count = installed.Size().unwrap_or(0);
+            for i in 0..count {
+                if engines.len() >= max_count {
+                    break;
+                }
+                if let Ok(lang) = installed.GetAt(i) {
+                    if let Ok(tag) = lang.LanguageTag() {
+                        let s = tag.to_string();
+                        if s.to_ascii_lowercase().starts_with("zh") {
+                            try_push_tag(&mut engines, &mut seen_tags, &s, max_count);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if engines.len() < max_count {
+        if let Ok(user_eng) = OcrEngine::TryCreateFromUserProfileLanguages() {
+            let tag = resolved_engine_tag(&user_eng, "user-profile");
+            if !seen_tags.contains(&tag) {
+                seen_tags.push(tag);
+                engines.push(user_eng);
+            }
+        }
+    }
+
+    for extra in EXTRA_FALLBACK_TAGS {
+        try_push_tag(&mut engines, &mut seen_tags, extra, max_count);
     }
 
     engines

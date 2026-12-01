@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -20,12 +22,65 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use ttree_core::{WINDOW_MAX_HEIGHT, WINDOW_MAX_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 use ttree_storage::{HistoryStore, SettingsStore};
 
-use crate::state::{ActionTag, AppController, TabMode, UiEvent};
+use crate::state::{ActionTag, AppController, TabMode, UiEvent, UiEventSender};
+
+const FAST_POLL_INTERVAL_SECS: f64 = 0.025;
+const IDLE_POLL_INTERVAL_SECS: f64 = 1.0;
+
+static MAIN_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+/// 将事件排空投递到 GCD 主队列，确保即使应用处于隐藏或 App Nap 状态，
+/// `UiEvent::OcrCompleted` 与全局快捷键也能在毫秒级唤醒主线程而无需等待 `NSTimer`。
+pub fn wake_main_queue() {
+    if MAIN_WAKE_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        unsafe {
+            dispatch_async_f(
+                std::ptr::addr_of!(_dispatch_main_q),
+                std::ptr::null_mut(),
+                drain_events_on_main,
+            );
+        }
+    }
+}
+
+extern "C" fn drain_events_on_main(_context: *mut c_void) {
+    MAIN_WAKE_PENDING.store(false, Ordering::SeqCst);
+    let mut need_retry = false;
+    UI_CTX.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(ctx) = borrow.as_mut() {
+                drain_pending_events(ctx);
+                sync_poll_timer_cadence(ctx);
+            }
+        } else {
+            need_retry = true;
+        }
+    });
+    if need_retry {
+        wake_main_queue();
+    }
+}
 
 struct GlobalUiContext {
     ctrl: AppController,
     startup_ocr_at: Option<std::time::Instant>,
+    hk_rx: UnboundedReceiver<GlobalHotKeyEvent>,
     ui_rx: UnboundedReceiver<UiEvent>,
+    dispatcher: Retained<ActionDispatcher>,
+    poll_timer: Option<Retained<NSTimer>>,
+    poll_fast_mode: bool,
     _status_item: Retained<NSStatusItem>,
 }
 
@@ -38,9 +93,54 @@ fn with_ctx<F: FnOnce(&mut GlobalUiContext)>(f: F) {
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             if let Some(ctx) = borrow.as_mut() {
                 f(ctx);
+                sync_poll_timer_cadence(ctx);
             }
         }
     });
+}
+
+fn drain_pending_events(ctx: &mut GlobalUiContext) {
+    while let Ok(hk_ev) = ctx.hk_rx.try_recv() {
+        if !ctx.ctrl.recording_shortcut && hk_ev.state == HotKeyState::Pressed {
+            if let Some(action) = ctx.ctrl.parsed_shortcuts.action_for_id(hk_ev.id) {
+                ctx.ctrl.handle_hotkey_action(action);
+            }
+        }
+    }
+    while let Ok(ui_ev) = ctx.ui_rx.try_recv() {
+        ctx.ctrl.handle_ui_event(ui_ev);
+    }
+}
+
+fn schedule_poll_timer(dispatcher: &ActionDispatcher, fast: bool) -> Retained<NSTimer> {
+    let interval = if fast {
+        FAST_POLL_INTERVAL_SECS
+    } else {
+        IDLE_POLL_INTERVAL_SECS
+    };
+    unsafe {
+        let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+            interval,
+            dispatcher,
+            sel!(handleTimer:),
+            None,
+            true,
+        );
+        let run_loop = NSRunLoop::mainRunLoop();
+        run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+        timer
+    }
+}
+
+fn sync_poll_timer_cadence(ctx: &mut GlobalUiContext) {
+    let want_fast = ctx.ctrl.window.isVisible() || ctx.startup_ocr_at.is_some();
+    if ctx.poll_timer.is_none() || ctx.poll_fast_mode != want_fast {
+        if let Some(old) = ctx.poll_timer.take() {
+            old.invalidate();
+        }
+        ctx.poll_timer = Some(schedule_poll_timer(&ctx.dispatcher, want_fast));
+        ctx.poll_fast_mode = want_fast;
+    }
 }
 
 pub fn on_splitter_drag(splitter_id: u8, delta_down: f64) {
@@ -77,17 +177,7 @@ define_class!(
             with_ctx(|ctx| {
                 let recording = crate::shortcut_recorder::is_recording(&ctx.ctrl.window);
                 ctx.ctrl.set_shortcut_recording(recording);
-                while let Ok(hk_ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                    if !ctx.ctrl.recording_shortcut && hk_ev.state == HotKeyState::Pressed {
-                        if let Some(action) = ctx.ctrl.parsed_shortcuts.action_for_id(hk_ev.id)
-                        {
-                            ctx.ctrl.handle_hotkey_action(action);
-                        }
-                    }
-                }
-                while let Ok(ui_ev) = ctx.ui_rx.try_recv() {
-                    ctx.ctrl.handle_ui_event(ui_ev);
-                }
+                drain_pending_events(ctx);
                 if ctx.startup_ocr_at.is_some_and(|at| std::time::Instant::now() >= at) {
                     ctx.startup_ocr_at = None;
                     ctx.ctrl.trigger_ocr();
@@ -179,7 +269,13 @@ pub fn run() {
         build_main_window(mtm, win_w, win_h, appearance.panel_opacity, &dispatcher);
 
     let status_item = build_status_bar_item(mtm, &dispatcher);
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (ui_tx_raw, ui_rx) = mpsc::unbounded_channel();
+    let ui_tx = UiEventSender::new(ui_tx_raw, wake_main_queue);
+    let (hk_tx, hk_rx) = mpsc::unbounded_channel();
+    GlobalHotKeyEvent::set_event_handler(Some(move |ev| {
+        let _ = hk_tx.send(ev);
+        wake_main_queue();
+    }));
 
     let mut ctrl = AppController::build(
         mtm,
@@ -197,27 +293,31 @@ pub fn run() {
         ctrl.show_and_focus_window();
     }
 
+    let startup_ocr = std::env::args().any(|arg| arg == "--ocr");
+    let startup_ocr_at = startup_ocr
+        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(800));
+    let initial_fast = ctrl.window.isVisible() || startup_ocr_at.is_some();
+    let initial_timer = schedule_poll_timer(&dispatcher, initial_fast);
+
     UI_CTX.with(|cell| {
         *cell.borrow_mut() = Some(GlobalUiContext {
             ctrl,
-            startup_ocr_at: std::env::args()
-                .any(|arg| arg == "--ocr")
-                .then(|| std::time::Instant::now() + std::time::Duration::from_millis(800)),
+            startup_ocr_at,
+            hk_rx,
             ui_rx,
+            dispatcher: dispatcher.clone(),
+            poll_timer: Some(initial_timer),
+            poll_fast_mode: initial_fast,
             _status_item: status_item,
         });
     });
 
-    unsafe {
-        let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-            0.025,
-            &dispatcher,
-            sel!(handleTimer:),
-            None,
-            true,
-        );
-        let run_loop = NSRunLoop::mainRunLoop();
-        run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+    if !startup_ocr {
+        rt.spawn(async {
+            // 启动 1.5 秒后在后台预热 Apple Vision，避免首次截图或系统清理 E5RT 缓存后阻塞 15~30 秒。
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let _ = tokio::task::spawn_blocking(ttree_ocr::warmup_background).await;
+        });
     }
 
     app.run();

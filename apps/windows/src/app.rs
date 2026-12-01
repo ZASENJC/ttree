@@ -100,6 +100,7 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_APP_UI_WAKE: u32 = WM_APP + 3;
 
 const WA_INACTIVE: usize = 0;
 const EN_CHANGE: u16 = 0x0300;
@@ -396,6 +397,7 @@ extern "system" {
     fn SetLayeredWindowAttributes(hWnd: HWND, crKey: u32, bAlpha: u8, dwFlags: u32) -> BOOL;
     fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
     fn GetWindowTextLengthW(hWnd: HWND) -> i32;
     fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
@@ -2688,10 +2690,14 @@ impl Win32AppState {
         self.ocr_in_flight = true;
         ShowWindow(self.hwnd, SW_HIDE);
         let tx = self.ui_tx.clone();
+        let hwnd_raw = self.hwnd as usize;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(120));
             let res = ttree_ocr::capture_and_recognize();
             let _ = tx.send(UiEvent::OcrDone(res));
+            unsafe {
+                let _ = PostMessageW(hwnd_raw as HWND, WM_APP_UI_WAKE, 0, 0);
+            }
         });
     }
 
@@ -3546,6 +3552,10 @@ unsafe extern "system" fn main_wnd_proc(
                     st.layout_chat_scroll(lparam as i32);
                 }
             });
+            0
+        }
+        m if m == WM_APP_UI_WAKE => {
+            with_state(|st| st.poll_tick());
             0
         }
         WM_TIMER => {

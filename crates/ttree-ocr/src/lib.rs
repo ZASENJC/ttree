@@ -72,6 +72,9 @@ pub fn capture_and_recognize() -> Result<OcrOutcome, String> {
         return Ok(OcrOutcome::Busy);
     };
 
+    // 若 Vision 尚未热身或 E5RT 编译缓存被系统回收，在用户拖选截图期间并行预热，避免松手后干等。
+    vision::spawn_parallel_warmup_if_needed();
+
     match screenshot::capture_interactive()? {
         screenshot::CaptureResult::Captured(temp_path) => {
             recognize_file(&temp_path.to_string_lossy())
@@ -80,6 +83,26 @@ pub fn capture_and_recognize() -> Result<OcrOutcome, String> {
         screenshot::CaptureResult::PermissionDenied(msg) => Ok(OcrOutcome::PermissionDenied(msg)),
     }
 }
+
+/// 检查当前平台的 OCR 引擎或系统模型缓存是否需要后台预热。
+#[cfg(target_os = "macos")]
+pub fn needs_warmup() -> bool {
+    vision::needs_warmup()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn needs_warmup() -> bool {
+    false
+}
+
+/// 在后台安全预热 OCR 引擎与模型编译缓存（已热身或正在预热时自动跳过）。
+#[cfg(target_os = "macos")]
+pub fn warmup_background() {
+    vision::warmup_if_needed(false);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn warmup_background() {}
 
 #[cfg(target_os = "windows")]
 pub fn capture_and_recognize() -> Result<OcrOutcome, String> {
